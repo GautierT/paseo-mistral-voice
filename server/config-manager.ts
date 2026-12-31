@@ -1,5 +1,7 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PreviousSpeechSnapshots, SecretStore } from "./store";
+
+type PaseoApi = PluginServerContext["paseo"];
 
 const READ_ONLY_KEYS = ["hasApiKey", "hasCustomBaseUrl", "apiKey"] as const;
 
