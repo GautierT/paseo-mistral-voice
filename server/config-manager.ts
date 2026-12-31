@@ -1,12 +1,23 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import type { PreviousSpeechSnapshots, SecretStore } from "./store";
+import {
+  readRawDaemonSpeechSites,
+  type PreviousSpeechSnapshots,
+  type RawDaemonSpeechSites,
+  type SecretStore,
+} from "./store";
 
-type PaseoApi = PluginServerContext["paseo"];
+export type PaseoApi = PluginServerContext["paseo"];
 
-const READ_ONLY_KEYS = ["hasApiKey", "hasCustomBaseUrl", "apiKey"] as const;
+export const GATEWAY_BASE_PATH = "/mistral-voice/v1";
+
+const READ_ONLY_KEYS = ["hasApiKey", "hasCustomBaseUrl"] as const;
+const OPENAI_STT_FIELDS = ["apiKey", "baseUrl", "model", "language", "confidenceThreshold"] as const;
+const OPENAI_TTS_FIELDS = ["apiKey", "baseUrl", "model", "voice"] as const;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 function omitKeys(
@@ -20,17 +31,18 @@ function omitKeys(
   return out;
 }
 
-export function isLoopbackUrl(url: unknown): boolean {
-  return typeof url === "string" && /^http:\/\/127\.0\.0\.1:\d+\/v1\/?$/.test(url);
+/**
+ * Matches ONLY URLs belonging to mistral-voice's dedicated loopback route
+ * (or the exact active baseUrl). Never matches unrelated local servers such as
+ * a user's own Whisper instance on http://127.0.0.1:8000/v1.
+ */
+export function isOurGatewayUrl(url: unknown, activeBaseUrl?: string): boolean {
+  if (typeof url !== "string") return false;
+  if (activeBaseUrl && url === activeBaseUrl) return true;
+  return /^http:\/\/127\.0\.0\.1:\d+\/mistral-voice\/v1\/?$/.test(url);
 }
 
-interface SpeechSites {
-  dictationStt: Record<string, unknown> | null;
-  voiceModeStt: Record<string, unknown> | null;
-  voiceModeTts: Record<string, unknown> | null;
-}
-
-function extractSpeechSites(config: unknown): SpeechSites {
+function extractWireSpeechSites(config: unknown): RawDaemonSpeechSites {
   const root = asRecord(config);
   const features = asRecord(root?.features);
   const dictation = asRecord(features?.dictation);
@@ -47,7 +59,7 @@ export async function getManagedSitesStatus(
   baseUrl: string,
 ): Promise<{ dictationStt: boolean; voiceModeStt: boolean; voiceModeTts: boolean }> {
   const { config } = await paseo.config.get();
-  const sites = extractSpeechSites(config);
+  const sites = extractWireSpeechSites(config);
   const matches = (site: Record<string, unknown> | null) =>
     site?.provider === "openai" && site.baseUrl === baseUrl;
   return {
@@ -57,42 +69,73 @@ export async function getManagedSitesStatus(
   };
 }
 
-function prepareRestoreSite(
+/**
+ * Builds a lossless restore patch for Paseo's mergeSpeechSettingsPatch:
+ * - For `openai` -> `openai`, Paseo merges keys instead of replacing, so every
+ *   optional OpenAI field absent from the snapshot must be explicitly set to `null`.
+ * - For `openai` -> `local`, Paseo replaces the site cleanly when `provider` changes.
+ */
+export function buildRestorePatch(
   snapshot: Record<string, unknown> | null | undefined,
-  mistralKey: string | null,
+  kind: "stt" | "tts",
 ): Record<string, unknown> | null {
   if (!snapshot || typeof snapshot.provider !== "string") return null;
   const clean = omitKeys(snapshot, READ_ONLY_KEYS);
-  if (
-    clean.provider === "openai" &&
-    typeof clean.baseUrl === "string" &&
-    clean.baseUrl.includes("api.mistral.ai") &&
-    mistralKey
-  ) {
-    clean.apiKey = mistralKey;
+
+  if (clean.provider === "openai") {
+    const fields = kind === "stt" ? OPENAI_STT_FIELDS : OPENAI_TTS_FIELDS;
+    const patch: Record<string, unknown> = { provider: "openai" };
+    for (const field of fields) {
+      const val = clean[field];
+      patch[field] = val !== undefined ? val : null;
+    }
+    return patch;
   }
+
   return clean;
+}
+
+function snapshotSourceSite(
+  rawSite: Record<string, unknown> | null,
+  wireSite: Record<string, unknown> | null,
+): Record<string, unknown> {
+  // Prefer the raw config.json block so real apiKey / baseUrl / model values survive restore.
+  if (rawSite && typeof rawSite.provider === "string") {
+    return omitKeys(rawSite, READ_ONLY_KEYS);
+  }
+  if (wireSite && typeof wireSite.provider === "string") {
+    return omitKeys(wireSite, READ_ONLY_KEYS);
+  }
+  // Unconfigured site defaults to local in Paseo.
+  return { provider: "local" };
+}
+
+export interface SyncSpeechParams {
+  baseUrl: string;
+  token: string;
+  hasKey: boolean;
+  dictationSttEnabled: boolean;
+  voiceModeSttEnabled: boolean;
+  voiceModeTtsEnabled: boolean;
+  sttModel: string;
+  ttsModel: string;
+  ttsVoiceId: string;
+  readRawSites?: () => Promise<RawDaemonSpeechSites | null>;
 }
 
 export async function syncAllSpeechSites(
   paseo: PaseoApi,
   store: SecretStore,
-  params: {
-    baseUrl: string;
-    token: string;
-    hasKey: boolean;
-    dictationSttEnabled: boolean;
-    voiceModeSttEnabled: boolean;
-    voiceModeTtsEnabled: boolean;
-    sttModel: string;
-    ttsModel: string;
-    ttsVoiceId: string;
-  },
+  params: SyncSpeechParams,
 ): Promise<void> {
-  const { config } = await paseo.config.get();
-  const current = extractSpeechSites(config);
-  const snapshots: PreviousSpeechSnapshots = await store.readPreviousSpeech();
-  const mistralKey = await store.readMistralKey();
+  const [{ config }, rawSites, snapshots] = await Promise.all([
+    paseo.config.get(),
+    (params.readRawSites ?? readRawDaemonSpeechSites)(),
+    store.readPreviousSpeech(),
+  ]);
+
+  const wireSites = extractWireSpeechSites(config);
+  const nextSnapshots: PreviousSpeechSnapshots = { ...snapshots };
 
   const wantDictationStt = params.hasKey && params.dictationSttEnabled;
   const wantVoiceModeStt = params.hasKey && params.voiceModeSttEnabled;
@@ -105,9 +148,13 @@ export async function syncAllSpeechSites(
   } = {};
 
   // 1. Dictation STT
+  const dictOurs = isOurGatewayUrl(wireSites.dictationStt?.baseUrl, params.baseUrl);
   if (wantDictationStt) {
-    if (current.dictationStt && !isLoopbackUrl(current.dictationStt.baseUrl)) {
-      snapshots.dictationStt = omitKeys(current.dictationStt, READ_ONLY_KEYS);
+    if (!dictOurs) {
+      nextSnapshots.dictationStt = snapshotSourceSite(
+        rawSites?.dictationStt ?? null,
+        wireSites.dictationStt,
+      );
       snapshotsChanged = true;
     }
     featuresPatch.dictation = {
@@ -116,21 +163,27 @@ export async function syncAllSpeechSites(
         baseUrl: params.baseUrl,
         apiKey: params.token,
         model: params.sttModel,
+        language: null,
+        confidenceThreshold: null,
       },
     };
-  } else if (current.dictationStt && isLoopbackUrl(current.dictationStt.baseUrl)) {
-    const restored = prepareRestoreSite(snapshots.dictationStt, mistralKey);
+  } else if (dictOurs) {
+    const restored = buildRestorePatch(nextSnapshots.dictationStt, "stt");
     if (restored) {
       featuresPatch.dictation = { stt: restored };
-      delete snapshots.dictationStt;
+      delete nextSnapshots.dictationStt;
       snapshotsChanged = true;
     }
   }
 
   // 2. Voice Mode STT
+  const vmSttOurs = isOurGatewayUrl(wireSites.voiceModeStt?.baseUrl, params.baseUrl);
   if (wantVoiceModeStt) {
-    if (current.voiceModeStt && !isLoopbackUrl(current.voiceModeStt.baseUrl)) {
-      snapshots.voiceModeStt = omitKeys(current.voiceModeStt, READ_ONLY_KEYS);
+    if (!vmSttOurs) {
+      nextSnapshots.voiceModeStt = snapshotSourceSite(
+        rawSites?.voiceModeStt ?? null,
+        wireSites.voiceModeStt,
+      );
       snapshotsChanged = true;
     }
     featuresPatch.voiceMode = {
@@ -140,21 +193,27 @@ export async function syncAllSpeechSites(
         baseUrl: params.baseUrl,
         apiKey: params.token,
         model: params.sttModel,
+        language: null,
+        confidenceThreshold: null,
       },
     };
-  } else if (current.voiceModeStt && isLoopbackUrl(current.voiceModeStt.baseUrl)) {
-    const restored = prepareRestoreSite(snapshots.voiceModeStt, mistralKey);
+  } else if (vmSttOurs) {
+    const restored = buildRestorePatch(nextSnapshots.voiceModeStt, "stt");
     if (restored) {
       featuresPatch.voiceMode = { ...featuresPatch.voiceMode, stt: restored };
-      delete snapshots.voiceModeStt;
+      delete nextSnapshots.voiceModeStt;
       snapshotsChanged = true;
     }
   }
 
   // 3. Voice Mode TTS
+  const vmTtsOurs = isOurGatewayUrl(wireSites.voiceModeTts?.baseUrl, params.baseUrl);
   if (wantVoiceModeTts) {
-    if (current.voiceModeTts && !isLoopbackUrl(current.voiceModeTts.baseUrl)) {
-      snapshots.voiceModeTts = omitKeys(current.voiceModeTts, READ_ONLY_KEYS);
+    if (!vmTtsOurs) {
+      nextSnapshots.voiceModeTts = snapshotSourceSite(
+        rawSites?.voiceModeTts ?? null,
+        wireSites.voiceModeTts,
+      );
       snapshotsChanged = true;
     }
     featuresPatch.voiceMode = {
@@ -167,21 +226,29 @@ export async function syncAllSpeechSites(
         voice: params.ttsVoiceId,
       },
     };
-  } else if (current.voiceModeTts && isLoopbackUrl(current.voiceModeTts.baseUrl)) {
-    const restored = prepareRestoreSite(snapshots.voiceModeTts, mistralKey);
+  } else if (vmTtsOurs) {
+    const restored = buildRestorePatch(nextSnapshots.voiceModeTts, "tts");
     if (restored) {
       featuresPatch.voiceMode = { ...featuresPatch.voiceMode, tts: restored };
-      delete snapshots.voiceModeTts;
+      delete nextSnapshots.voiceModeTts;
       snapshotsChanged = true;
     }
   }
 
-  if (snapshotsChanged) {
-    await store.writePreviousSpeech(snapshots);
+  // Persist snapshots BEFORE mutating Paseo config so a crash mid-patch never loses them.
+  if (snapshotsChanged && (wantDictationStt || wantVoiceModeStt || wantVoiceModeTts)) {
+    await store.writePreviousSpeech(nextSnapshots);
   }
 
   if (featuresPatch.dictation || featuresPatch.voiceMode) {
     await paseo.config.patch({ features: featuresPatch });
+  }
+
+  // Clear consumed snapshots only AFTER Paseo accepted the restore patch.
+  if (snapshotsChanged && !(wantDictationStt || wantVoiceModeStt || wantVoiceModeTts)) {
+    await store.writePreviousSpeech(nextSnapshots);
+  } else if (snapshotsChanged) {
+    await store.writePreviousSpeech(nextSnapshots);
   }
 }
 
@@ -189,6 +256,7 @@ export async function restoreAllSpeechSitesIfOurs(
   paseo: PaseoApi,
   store: SecretStore,
   baseUrl: string,
+  readRawSites?: () => Promise<RawDaemonSpeechSites | null>,
 ): Promise<void> {
   await syncAllSpeechSites(paseo, store, {
     baseUrl,
@@ -200,5 +268,6 @@ export async function restoreAllSpeechSitesIfOurs(
     sttModel: "",
     ttsModel: "",
     ttsVoiceId: "",
+    readRawSites,
   });
 }

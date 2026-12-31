@@ -82,6 +82,8 @@ export const messages = defineTranslations({
       "bias.resetBtn": "Restore defaults",
       "bias.savedMsg": "Vocabulary saved ({{count}} active terms).",
       "bias.resetMsg": "Default vocabulary restored.",
+      "bias.conflictMsg": "Vocabulary was modified on another device. Reload to avoid overwriting.",
+      "bias.reloadDraftBtn": "Reload latest",
 
       "key.section": "Mistral API Key",
       "key.label": "API key",
@@ -183,6 +185,8 @@ export const messages = defineTranslations({
       "bias.resetBtn": "Rétablir par défaut",
       "bias.savedMsg": "Vocabulaire enregistré ({{count}} termes actifs).",
       "bias.resetMsg": "Vocabulaire par défaut rétabli.",
+      "bias.conflictMsg": "Le vocabulaire a été modifié sur un autre appareil. Rechargez pour éviter d'écraser.",
+      "bias.reloadDraftBtn": "Recharger",
 
       "key.section": "Clé API Mistral",
       "key.label": "Clé API",

@@ -7,7 +7,9 @@ import {
   type MistralModelId,
   type MistralVoiceSettingsValues,
 } from "../shared/contracts";
+import { GATEWAY_BASE_PATH } from "./config-manager";
 import { extractBoundary, parseMultipart } from "./multipart";
+import { createTestWav16k, extractPcmFromWav } from "./wav";
 
 const MISTRAL_TRANSCRIPTIONS_URL = "https://api.mistral.ai/v1/audio/transcriptions";
 const MISTRAL_SPEECH_URL = "https://api.mistral.ai/v1/audio/speech";
@@ -15,9 +17,13 @@ const MISTRAL_VOICES_URL = "https://api.mistral.ai/v1/audio/voices?limit=100";
 
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const PREFERRED_PORT = 18765;
-const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_RETRIES = 1;
-const RETRY_DELAY_MS = 350;
+const MIN_STT_TIMEOUT_MS = 30_000;
+const MAX_STT_TIMEOUT_MS = 240_000;
+const STT_TIMEOUT_PER_MB_MS = 10_000;
+const TTS_TIMEOUT_MS = 30_000;
+const RPC_TIMEOUT_MS = 20_000;
+const RPC_MAX_RETRIES = 1;
+const RPC_RETRY_DELAY_MS = 350;
 
 export interface ProxyCallbacks {
   getToken: () => string;
@@ -93,40 +99,49 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || status >= 500;
 }
 
-async function fetchWithTimeoutRetry(
+export function computeSttTimeoutMs(audioBytes: number): number {
+  const mb = Math.ceil(Math.max(0, audioBytes) / (1024 * 1024));
+  return Math.min(MAX_STT_TIMEOUT_MS, MIN_STT_TIMEOUT_MS + mb * STT_TIMEOUT_PER_MB_MS);
+}
+
+/**
+ * Runs fetch + full response body read under one timeout so stalled response streams
+ * cannot hang indefinitely. Proxy routes use maxRetries=0 because Paseo's OpenAI SDK
+ * already retries 429/5xx, preventing retry amplification.
+ */
+async function fetchBufferedWithTimeout(
   url: string,
   init: RequestInit,
-  label: string,
-): Promise<Response> {
+  options: { timeoutMs: number; maxRetries: number; label: string },
+): Promise<{ status: number; ok: boolean; contentType: string; body: Buffer }> {
   let lastError: unknown;
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= options.maxRetries; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs);
     try {
-      const res = await fetch(url, {
-        ...init,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!res.ok && isRetryableStatus(res.status) && attempt < MAX_RETRIES) {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      const body = Buffer.from(await res.arrayBuffer());
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.ok && isRetryableStatus(res.status) && attempt < options.maxRetries) {
         console.warn(
-          `[mistral-voice] ${label} HTTP ${res.status}, retrying (${attempt + 1}/${MAX_RETRIES})…`,
+          `[mistral-voice] ${options.label} HTTP ${res.status}, retrying (${attempt + 1}/${options.maxRetries})…`,
         );
-        await sleep(RETRY_DELAY_MS * (attempt + 1));
+        await sleep(RPC_RETRY_DELAY_MS * (attempt + 1));
         continue;
       }
-      return res;
+      return { status: res.status, ok: res.ok, contentType, body };
     } catch (err: unknown) {
-      clearTimeout(timer);
       lastError = err;
-      if (attempt < MAX_RETRIES) {
+      if (attempt < options.maxRetries) {
         const reason = err instanceof Error ? err.message : String(err);
         console.warn(
-          `[mistral-voice] ${label} failed (${reason}), retrying (${attempt + 1}/${MAX_RETRIES})…`,
+          `[mistral-voice] ${options.label} failed (${reason}), retrying (${attempt + 1}/${options.maxRetries})…`,
         );
-        await sleep(RETRY_DELAY_MS * (attempt + 1));
+        await sleep(RPC_RETRY_DELAY_MS * (attempt + 1));
         continue;
       }
+    } finally {
+      clearTimeout(timer);
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
@@ -137,7 +152,6 @@ function estimateWavDurationSeconds(audio: Buffer): number {
     const byteRate = audio.readUInt32LE(28);
     if (byteRate > 0) return (audio.length - 44) / byteRate;
   }
-  // Fallback for 16 kHz mono PCM16
   return Math.max(0, audio.length / 32000);
 }
 
@@ -201,7 +215,7 @@ export async function startMistralProxy(callbacks: ProxyCallbacks): Promise<Star
   return {
     server,
     port,
-    baseUrl: `http://127.0.0.1:${port}/v1`,
+    baseUrl: `http://127.0.0.1:${port}${GATEWAY_BASE_PATH}`,
     stop: () =>
       new Promise<void>((resolve) => {
         server.close(() => resolve());
@@ -250,12 +264,19 @@ async function handleRequest(
     return;
   }
 
-  if (req.method === "POST" && url.pathname === "/v1/audio/transcriptions") {
+  if (
+    req.method === "POST" &&
+    (url.pathname === `${GATEWAY_BASE_PATH}/audio/transcriptions` ||
+      url.pathname === "/v1/audio/transcriptions")
+  ) {
     await handleStt(req, res, callbacks, settings, biasTerms);
     return;
   }
 
-  if (req.method === "POST" && url.pathname === "/v1/audio/speech") {
+  if (
+    req.method === "POST" &&
+    (url.pathname === `${GATEWAY_BASE_PATH}/audio/speech` || url.pathname === "/v1/audio/speech")
+  ) {
     await handleTts(req, res, callbacks, settings);
     return;
   }
@@ -310,7 +331,7 @@ async function handleStt(
   });
 
   const t0 = Date.now();
-  const upstream = await fetchWithTimeoutRetry(
+  const upstream = await fetchBufferedWithTimeout(
     MISTRAL_TRANSCRIPTIONS_URL,
     {
       method: "POST",
@@ -320,10 +341,14 @@ async function handleStt(
       },
       body: payload.body,
     },
-    "STT",
+    {
+      timeoutMs: computeSttTimeoutMs(file.data.length),
+      maxRetries: 0,
+      label: "STT",
+    },
   );
   const durationMs = Date.now() - t0;
-  const textBody = await upstream.text();
+  const textBody = upstream.body.toString("utf8");
 
   if (!upstream.ok) {
     const msg = `Mistral STT HTTP ${upstream.status}: ${textBody.slice(0, 300)}`;
@@ -406,9 +431,13 @@ async function handleTts(
       ? body.response_format
       : "pcm";
 
+  // Mistral's "pcm" format outputs 32-bit float LE, whereas Paseo OpenAITTS expects 16-bit int PCM.
+  // Request "wav" (24 kHz 16-bit mono PCM) and strip the RIFF/WAV container cleanly.
+  const mistralFormat = requestedFormat === "pcm" ? "wav" : requestedFormat;
   const voiceId = settings.ttsVoiceId.trim() || DEFAULT_TTS_VOICE_ID;
+
   const t0 = Date.now();
-  const upstream = await fetchWithTimeoutRetry(
+  const upstream = await fetchBufferedWithTimeout(
     MISTRAL_SPEECH_URL,
     {
       method: "POST",
@@ -420,15 +449,19 @@ async function handleTts(
         model: settings.ttsModel,
         input,
         voice_id: voiceId,
-        response_format: requestedFormat,
+        response_format: mistralFormat,
       }),
     },
-    "TTS",
+    {
+      timeoutMs: TTS_TIMEOUT_MS,
+      maxRetries: 0,
+      label: "TTS",
+    },
   );
   const durationMs = Date.now() - t0;
 
   if (!upstream.ok) {
-    const errText = await upstream.text();
+    const errText = upstream.body.toString("utf8");
     const msg = `Mistral TTS HTTP ${upstream.status}: ${errText.slice(0, 300)}`;
     callbacks.onError(msg);
     console.error(`[mistral-voice] ${msg}`);
@@ -436,11 +469,9 @@ async function handleTts(
     return;
   }
 
-  // Mistral returns JSON { audio_data: "<base64>" }; decode to raw audio bytes for Paseo.
-  const upstreamContentType = upstream.headers.get("content-type") ?? "";
   let audioBuffer: Buffer;
-  if (upstreamContentType.includes("application/json")) {
-    const parsed = (await upstream.json()) as { audio_data?: string };
+  if (upstream.contentType.includes("application/json")) {
+    const parsed = JSON.parse(upstream.body.toString("utf8")) as { audio_data?: string };
     if (!parsed.audio_data) {
       const msg = "Mistral TTS response missing audio_data.";
       callbacks.onError(msg);
@@ -449,56 +480,35 @@ async function handleTts(
     }
     audioBuffer = Buffer.from(parsed.audio_data, "base64");
   } else {
-    audioBuffer = Buffer.from(await upstream.arrayBuffer());
+    audioBuffer = upstream.body;
+  }
+
+  let outBuffer = audioBuffer;
+  let responseContentType: string;
+  if (requestedFormat === "pcm") {
+    const extracted = extractPcmFromWav(audioBuffer);
+    outBuffer = extracted.pcm;
+    responseContentType = `audio/pcm;rate=${extracted.sampleRate}`;
+  } else if (requestedFormat === "wav") {
+    responseContentType = "audio/wav";
+  } else if (requestedFormat === "mp3") {
+    responseContentType = "audio/mpeg";
+  } else if (requestedFormat === "opus") {
+    responseContentType = "audio/opus";
+  } else {
+    responseContentType = "audio/flac";
   }
 
   callbacks.onTtsSuccess(input.length);
   console.log(
-    `[mistral-voice] synthesized tts model=${settings.ttsModel} fmt=${requestedFormat} chars=${input.length} bytes=${audioBuffer.length} ms=${durationMs}`,
+    `[mistral-voice] synthesized tts model=${settings.ttsModel} fmt=${requestedFormat} ctype=${responseContentType} chars=${input.length} bytes=${outBuffer.length} ms=${durationMs}`,
   );
-
-  // Voxtral TTS outputs 24 kHz 16-bit mono PCM; signal sample rate explicitly for Paseo OpenAITTS.
-  const responseContentType =
-    requestedFormat === "pcm"
-      ? "audio/pcm;rate=24000"
-      : requestedFormat === "wav"
-        ? "audio/wav"
-        : requestedFormat === "mp3"
-          ? "audio/mpeg"
-          : requestedFormat === "opus"
-            ? "audio/opus"
-            : "audio/flac";
 
   res.writeHead(200, {
     "content-type": responseContentType,
-    "content-length": audioBuffer.length,
+    "content-length": outBuffer.length,
   });
-  res.end(audioBuffer);
-}
-
-function createSilentWav16k(seconds = 1): Buffer {
-  const sampleRate = 16000;
-  const numSamples = Math.floor(sampleRate * seconds);
-  const pcmLen = numSamples * 2;
-  const buf = Buffer.alloc(44 + pcmLen);
-  buf.write("RIFF", 0);
-  buf.writeUInt32LE(36 + pcmLen, 4);
-  buf.write("WAVE", 8);
-  buf.write("fmt ", 12);
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(1, 22);
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);
-  buf.writeUInt16LE(16, 34);
-  buf.write("data", 36);
-  buf.writeUInt32LE(pcmLen, 40);
-  for (let i = 0; i < numSamples; i++) {
-    const sample = Math.round(6000 * Math.sin((2 * Math.PI * 440 * i) / sampleRate));
-    buf.writeInt16LE(sample, 44 + i * 2);
-  }
-  return buf;
+  res.end(outBuffer);
 }
 
 export async function testMistralConnection(
@@ -515,7 +525,7 @@ export async function testMistralConnection(
 }> {
   const biasTerms = parseContextBias(settings.contextBias).slice(0, MAX_CONTEXT_BIAS_ITEMS);
   const payload = buildMistralMultipart({
-    audio: createSilentWav16k(1),
+    audio: createTestWav16k(1),
     filename: "test.wav",
     contentType: "audio/wav",
     model: settings.model,
@@ -524,7 +534,7 @@ export async function testMistralConnection(
   });
 
   const t0 = Date.now();
-  const res = await fetchWithTimeoutRetry(
+  const res = await fetchBufferedWithTimeout(
     MISTRAL_TRANSCRIPTIONS_URL,
     {
       method: "POST",
@@ -534,10 +544,10 @@ export async function testMistralConnection(
       },
       body: payload.body,
     },
-    "STT-test",
+    { timeoutMs: RPC_TIMEOUT_MS, maxRetries: RPC_MAX_RETRIES, label: "STT-test" },
   );
   const durationMs = Date.now() - t0;
-  const raw = await res.text();
+  const raw = res.body.toString("utf8");
 
   if (!res.ok) {
     return {
@@ -573,18 +583,18 @@ export async function testMistralConnection(
 }
 
 export async function listMistralTtsVoices(apiKey: string): Promise<MistralVoiceSummary[]> {
-  const res = await fetchWithTimeoutRetry(
+  const res = await fetchBufferedWithTimeout(
     MISTRAL_VOICES_URL,
     {
       method: "GET",
       headers: { Authorization: `Bearer ${apiKey}` },
     },
-    "TTS-voices",
+    { timeoutMs: RPC_TIMEOUT_MS, maxRetries: RPC_MAX_RETRIES, label: "TTS-voices" },
   );
   if (!res.ok) {
     throw new Error(`Mistral voices HTTP ${res.status}`);
   }
-  const data = (await res.json()) as {
+  const data = JSON.parse(res.body.toString("utf8")) as {
     items?: Array<{
       id?: string;
       name?: string;
@@ -621,7 +631,7 @@ export async function synthesizePreviewWav(
     : "Hello, this is a preview of Mistral Voxtral voice in Paseo.";
 
   const t0 = Date.now();
-  const res = await fetchWithTimeoutRetry(
+  const res = await fetchBufferedWithTimeout(
     MISTRAL_SPEECH_URL,
     {
       method: "POST",
@@ -636,22 +646,20 @@ export async function synthesizePreviewWav(
         response_format: "wav",
       }),
     },
-    "TTS-preview",
+    { timeoutMs: RPC_TIMEOUT_MS, maxRetries: RPC_MAX_RETRIES, label: "TTS-preview" },
   );
   const durationMs = Date.now() - t0;
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Mistral TTS preview HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    throw new Error(`Mistral TTS preview HTTP ${res.status}: ${res.body.toString("utf8").slice(0, 200)}`);
   }
 
-  const ctype = res.headers.get("content-type") ?? "";
   let base64: string;
-  if (ctype.includes("application/json")) {
-    const parsed = (await res.json()) as { audio_data?: string };
+  if (res.contentType.includes("application/json")) {
+    const parsed = JSON.parse(res.body.toString("utf8")) as { audio_data?: string };
     if (!parsed.audio_data) throw new Error("Mistral TTS preview missing audio_data.");
     base64 = parsed.audio_data;
   } else {
-    base64 = Buffer.from(await res.arrayBuffer()).toString("base64");
+    base64 = res.body.toString("base64");
   }
 
   return { base64, mimeType: "audio/wav", durationMs };

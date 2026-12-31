@@ -124,7 +124,7 @@ export const mistralVoiceSettings = defineSettings({
     enabled: z.boolean().default(true),
     model: mistralModelSchema.default("voxtral-small-transcribe-3-1"),
     language: z.string().default(""),
-    dictationPromptHint: z.boolean().default(true),
+    dictationPromptHint: z.boolean().default(false),
     contextBias: z.string().default(DEFAULT_CONTEXT_BIAS),
     voiceModeSttEnabled: z.boolean().default(false),
     voiceModeTtsEnabled: z.boolean().default(false),

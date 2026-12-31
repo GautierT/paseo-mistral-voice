@@ -1,7 +1,7 @@
 {
   "name": "paseo-mistral-voice",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
@@ -17,7 +17,8 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --import ./test/register-ts.mjs --test test/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.23.0",

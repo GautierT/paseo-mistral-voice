@@ -42,10 +42,12 @@ export default async function contribute(server: PluginServerContext) {
     console.log("[mistral-voice] Imported existing Mistral API key from Paseo config.");
   }
 
+  let cachedHasApiKey = (await store.readMistralKey()) !== null;
   const shimToken = await store.getOrCreateShimToken();
   let lastTranscriptionAt: string | null = null;
   let lastDurationMs: number | null = null;
   let lastError: string | null = null;
+  let stopping = false;
 
   const proxy: StartedProxy = await startMistralProxy({
     getToken: () => shimToken,
@@ -55,11 +57,15 @@ export default async function contribute(server: PluginServerContext) {
       lastTranscriptionAt = new Date().toISOString();
       lastDurationMs = durationMs;
       lastError = null;
-      void store.recordSttUsage(audioSeconds, model);
+      void store.recordSttUsage(audioSeconds, model).catch((err: unknown) => {
+        console.error("[mistral-voice] Failed to persist STT usage:", err);
+      });
     },
     onTtsSuccess: (chars) => {
       lastError = null;
-      void store.recordTtsUsage(chars);
+      void store.recordTtsUsage(chars).catch((err: unknown) => {
+        console.error("[mistral-voice] Failed to persist TTS usage:", err);
+      });
     },
     onError: (msg) => {
       lastError = msg;
@@ -68,32 +74,41 @@ export default async function contribute(server: PluginServerContext) {
 
   console.log(`[mistral-voice] Loopback proxy listening on ${proxy.baseUrl}`);
 
-  const syncRouting = async () => {
-    try {
-      const hasKey = (await store.readMistralKey()) !== null;
-      await syncAllSpeechSites(server.paseo, store, {
-        baseUrl: proxy.baseUrl,
-        token: shimToken,
-        hasKey,
-        dictationSttEnabled: currentSettings.enabled,
-        voiceModeSttEnabled: currentSettings.voiceModeSttEnabled,
-        voiceModeTtsEnabled: currentSettings.voiceModeTtsEnabled,
-        sttModel: currentSettings.model,
-        ttsModel: currentSettings.ttsModel,
-        ttsVoiceId: currentSettings.ttsVoiceId,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastError = `Config sync failed: ${msg}`;
-      console.error(`[mistral-voice] ${lastError}`);
-    }
+  // Single serialized queue so concurrent ON/OFF/model changes or teardown never race.
+  let syncChain: Promise<void> = Promise.resolve();
+  const enqueueSync = (options?: { forceRestore?: boolean }): Promise<void> => {
+    const task = syncChain.then(async () => {
+      if (stopping && !options?.forceRestore) return;
+      try {
+        const hasKey = options?.forceRestore ? false : (await store.readMistralKey()) !== null;
+        if (!options?.forceRestore) cachedHasApiKey = hasKey;
+        await syncAllSpeechSites(server.paseo, store, {
+          baseUrl: proxy.baseUrl,
+          token: shimToken,
+          hasKey,
+          dictationSttEnabled: currentSettings.enabled,
+          voiceModeSttEnabled: currentSettings.voiceModeSttEnabled,
+          voiceModeTtsEnabled: currentSettings.voiceModeTtsEnabled,
+          sttModel: currentSettings.model,
+          ttsModel: currentSettings.ttsModel,
+          ttsVoiceId: currentSettings.ttsVoiceId,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastError = `Config sync failed: ${msg}`;
+        console.error(`[mistral-voice] ${lastError}`);
+      }
+    });
+    syncChain = task.catch(() => {});
+    return task;
   };
 
-  await syncRouting();
+  await enqueueSync();
 
   const stopPromptHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background) return;
     if (!currentSettings.dictationPromptHint) return;
+    if (!currentSettings.enabled || !cachedHasApiKey) return;
     if (!request.capabilities.appendSystemPrompt) return;
     return {
       ...request,
@@ -113,7 +128,7 @@ export default async function contribute(server: PluginServerContext) {
       prev.ttsModel !== currentSettings.ttsModel ||
       prev.ttsVoiceId !== currentSettings.ttsVoiceId
     ) {
-      void syncRouting();
+      void enqueueSync();
     }
   });
 
@@ -127,6 +142,7 @@ export default async function contribute(server: PluginServerContext) {
       })),
       store.readUsage(),
     ]);
+    cachedHasApiKey = hasApiKey;
     const parsedBias = parseContextBias(currentSettings.contextBias);
     return {
       proxyRunning: true,
@@ -151,14 +167,18 @@ export default async function contribute(server: PluginServerContext) {
 
   server.handle(setApiKeyRpc, async ({ apiKey }) => {
     await store.writeMistralKey(apiKey);
+    cachedHasApiKey = true;
     lastError = null;
-    await syncRouting();
+    await enqueueSync();
     return { ok: true };
   });
 
   server.handle(clearApiKeyRpc, async () => {
+    // Restore previous speech settings BEFORE deleting the key, and mark bootstrap cleared
+    // so the removed key is never silently re-imported on reload.
+    cachedHasApiKey = false;
+    await enqueueSync({ forceRestore: true });
     await store.clearMistralKey();
-    await syncRouting();
     return { ok: true };
   });
 
@@ -196,8 +216,10 @@ export default async function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    stopping = true;
     stopPromptHook();
     stopSettingsSub();
+    await syncChain;
     await restoreAllSpeechSitesIfOurs(server.paseo, store, proxy.baseUrl).catch((err: unknown) => {
       console.error("[mistral-voice] Failed to restore speech config on stop:", err);
     });

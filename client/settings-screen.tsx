@@ -42,6 +42,10 @@ export interface MistralVoiceSettingsProps extends PluginSurfaceProps {
   playAudio?: PluginClientContext["playAudio"];
 }
 
+type FeedbackSection = "status" | "stt" | "voiceMode" | "bias" | "key";
+type SectionFeedback = { section: FeedbackSection; tone: "good" | "bad"; text: string } | null;
+type VersionedDraft = { text: string; baseRevision: string };
+
 function formatMinutes(seconds: number): string {
   return (seconds / 60).toFixed(1);
 }
@@ -75,39 +79,55 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
     staleTime: 10 * 60_000,
   });
 
-  const [biasDraft, setBiasDraft] = useState<string | null>(null);
-  const [langDraft, setLangDraft] = useState<string | null>(null);
+  const [biasDraft, setBiasDraft] = useState<VersionedDraft | null>(null);
+  const [langDraft, setLangDraft] = useState<VersionedDraft | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
-  const [feedback, setFeedback] = useState<{ tone: "good" | "bad"; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<SectionFeedback>(null);
 
   const apiKeyInputRef = useRef<SettingsInputHandle>(null);
   const langInputRef = useRef<SettingsInputHandle>(null);
 
   useEffect(() => {
-    if (settings.status === "ready") {
-      if (biasDraft === null) setBiasDraft(settings.values.contextBias);
-      if (langDraft === null) setLangDraft(settings.values.language);
-    }
-  }, [settings, biasDraft, langDraft]);
+    if (settings.status !== "ready") return;
+    setBiasDraft((prev) => {
+      if (prev === null) {
+        return { text: settings.values.contextBias, baseRevision: settings.revision };
+      }
+      // If user hasn't modified the draft, keep tracking remote updates cleanly.
+      if (prev.text === settings.values.contextBias && prev.baseRevision !== settings.revision) {
+        return { text: settings.values.contextBias, baseRevision: settings.revision };
+      }
+      return prev;
+    });
+    setLangDraft((prev) => {
+      if (prev === null) {
+        return { text: settings.values.language, baseRevision: settings.revision };
+      }
+      if (prev.text.trim() === settings.values.language && prev.baseRevision !== settings.revision) {
+        return { text: settings.values.language, baseRevision: settings.revision };
+      }
+      return prev;
+    });
+  }, [settings]);
 
   const setKeyMutation = useMutation({
     mutationFn: (apiKey: string) => callSetApiKey({ apiKey }),
     onSuccess: async () => {
       setApiKeyDraft("");
       apiKeyInputRef.current?.replaceText("");
-      setFeedback({ tone: "good", text: t("key.savedMsg") });
+      setFeedback({ section: "key", tone: "good", text: t("key.savedMsg") });
       await queryClient.invalidateQueries({ queryKey: ["mistral-voice"] });
     },
     onError: (err: unknown) => {
       const error = err instanceof Error ? err.message : String(err);
-      setFeedback({ tone: "bad", text: t("key.saveFail", { error }) });
+      setFeedback({ section: "key", tone: "bad", text: t("key.saveFail", { error }) });
     },
   });
 
   const clearKeyMutation = useMutation({
     mutationFn: () => callClearApiKey({}),
     onSuccess: async () => {
-      setFeedback({ tone: "good", text: t("key.clearedMsg") });
+      setFeedback({ section: "key", tone: "good", text: t("key.clearedMsg") });
       await queryClient.invalidateQueries({ queryKey: ["mistral-voice"] });
     },
   });
@@ -116,6 +136,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
     mutationFn: () => callTestConnection({}),
     onSuccess: async (res) => {
       setFeedback({
+        section: "status",
         tone: res.ok ? "good" : "bad",
         text: res.ok
           ? t("status.testOk", { message: res.message })
@@ -125,14 +146,14 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
     },
     onError: (err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
-      setFeedback({ tone: "bad", text: t("status.testFail", { message }) });
+      setFeedback({ section: "status", tone: "bad", text: t("status.testFail", { message }) });
     },
   });
 
   const resetUsageMutation = useMutation({
     mutationFn: () => callResetUsage({}),
     onSuccess: async () => {
-      setFeedback({ tone: "good", text: t("status.resetUsageDone") });
+      setFeedback({ section: "status", tone: "good", text: t("status.resetUsageDone") });
       await queryClient.invalidateQueries({ queryKey: ["mistral-voice", "status"] });
     },
   });
@@ -142,9 +163,14 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
     onSuccess: async (res) => {
       if (typeof playAudio === "function") {
         await playAudio({ base64: res.base64, mimeType: res.mimeType });
-        setFeedback({ tone: "good", text: t("voiceMode.previewOk", { ms: String(res.durationMs) }) });
+        setFeedback({
+          section: "voiceMode",
+          tone: "good",
+          text: t("voiceMode.previewOk", { ms: String(res.durationMs) }),
+        });
       } else {
         setFeedback({
+          section: "voiceMode",
           tone: "good",
           text: t("voiceMode.previewNoAudio", { ms: String(res.durationMs) }),
         });
@@ -152,14 +178,14 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
     },
     onError: (err: unknown) => {
       const error = err instanceof Error ? err.message : String(err);
-      setFeedback({ tone: "bad", text: t("voiceMode.previewFail", { error }) });
+      setFeedback({ section: "voiceMode", tone: "bad", text: t("voiceMode.previewFail", { error }) });
     },
   });
 
   const parsedBias = useMemo(
     () =>
       parseContextBias(
-        biasDraft ?? (settings.status === "ready" ? settings.values.contextBias : ""),
+        biasDraft?.text ?? (settings.status === "ready" ? settings.values.contextBias : ""),
       ),
     [biasDraft, settings],
   );
@@ -183,11 +209,18 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
 
   const overLimit = parsedBias.length > MAX_CONTEXT_BIAS_ITEMS;
   const biasDirty =
-    settings.status === "ready" && biasDraft !== null && biasDraft !== settings.values.contextBias;
+    settings.status === "ready" &&
+    biasDraft !== null &&
+    biasDraft.text !== settings.values.contextBias;
+  const biasHasConflict =
+    settings.status === "ready" &&
+    biasDirty &&
+    biasDraft !== null &&
+    biasDraft.baseRevision !== settings.revision;
   const langDirty =
     settings.status === "ready" &&
     langDraft !== null &&
-    langDraft.trim() !== settings.values.language;
+    langDraft.text.trim() !== settings.values.language;
 
   const styles = useMemo(
     () => ({
@@ -199,9 +232,10 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
         fontSize: theme.fontSize?.sm ?? 12,
       },
       feedbackBox: {
-        padding: 12,
+        padding: 10,
         borderRadius: 8,
         borderWidth: 1,
+        marginTop: 8,
       },
       textArea: {
         minHeight: layout.compact ? 220 : 260,
@@ -250,6 +284,22 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
     [theme, layout.compact],
   );
 
+  const renderSectionFeedback = (section: FeedbackSection) => {
+    if (!feedback || feedback.section !== section) return null;
+    const color =
+      feedback.tone === "good" ? theme.colors.statusSuccess : theme.colors.statusDanger;
+    return (
+      <View
+        style={[
+          styles.feedbackBox,
+          { borderColor: color, backgroundColor: theme.colors.surface1 },
+        ]}
+      >
+        <Text style={{ color, fontSize: theme.fontSize?.sm ?? 13 }}>{feedback.text}</Text>
+      </View>
+    );
+  };
+
   if (settings.status === "loading") {
     return (
       <View style={styles.container}>
@@ -282,14 +332,21 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
   const values = settings.values;
   const status = statusQuery.data;
 
-  const saveField = async (patch: Partial<typeof values>, successMessage?: string) => {
-    const ok = await settings.save({ ...values, ...patch }, settings.revision);
+  const saveField = async (
+    section: FeedbackSection,
+    patch: Partial<typeof values>,
+    successMessage?: string,
+    revisionOverride?: string,
+  ): Promise<boolean> => {
+    const rev = revisionOverride ?? settings.revision;
+    const ok = await settings.save({ ...values, ...patch }, rev);
     if (ok) {
-      if (successMessage) setFeedback({ tone: "good", text: successMessage });
+      if (successMessage) setFeedback({ section, tone: "good", text: successMessage });
       await queryClient.invalidateQueries({ queryKey: ["mistral-voice", "status"] });
     } else if (settings.saveError) {
-      setFeedback({ tone: "bad", text: settings.saveError });
+      setFeedback({ section, tone: "bad", text: settings.saveError });
     }
+    return ok;
   };
 
   const routedSites: string[] = [];
@@ -312,29 +369,6 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
 
   return (
     <View style={styles.container}>
-      {feedback ? (
-        <View
-          style={[
-            styles.feedbackBox,
-            {
-              borderColor:
-                feedback.tone === "good" ? theme.colors.statusSuccess : theme.colors.statusDanger,
-              backgroundColor: theme.colors.surface1,
-            },
-          ]}
-        >
-          <Text
-            style={{
-              color:
-                feedback.tone === "good" ? theme.colors.statusSuccess : theme.colors.statusDanger,
-              fontSize: theme.fontSize?.sm ?? 13,
-            }}
-          >
-            {feedback.text}
-          </Text>
-        </View>
-      ) : null}
-
       <SettingsSection title={t("status.section")}>
         <SettingsCard>
           <SettingsRow
@@ -392,6 +426,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             />
           ) : null}
         </SettingsCard>
+        {renderSectionFeedback("status")}
       </SettingsSection>
 
       <SettingsSection title={t("stt.section")}>
@@ -402,7 +437,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             value={values.enabled}
             disabled={settings.saving}
             onValueChange={(enabled) =>
-              void saveField({ enabled }, enabled ? t("stt.enabledMsg") : t("stt.disabledMsg"))
+              void saveField("stt", { enabled }, enabled ? t("stt.enabledMsg") : t("stt.disabledMsg"))
             }
           />
           <SettingsSwitch
@@ -412,6 +447,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             disabled={settings.saving}
             onValueChange={(dictationPromptHint) =>
               void saveField(
+                "stt",
                 { dictationPromptHint },
                 dictationPromptHint ? t("stt.promptHintOn") : t("stt.promptHintOff"),
               )
@@ -423,7 +459,9 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             value={values.model}
             options={MISTRAL_MODELS.map((m) => ({ value: m.value, label: m.label }))}
             disabled={settings.saving}
-            onValueChange={(model) => void saveField({ model }, t("stt.modelSaved", { model }))}
+            onValueChange={(model) =>
+              void saveField("stt", { model }, t("stt.modelSaved", { model }))
+            }
           />
           <SettingsInput
             ref={langInputRef}
@@ -432,7 +470,12 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             initialValue={values.language}
             placeholder={t("stt.languagePlaceholder")}
             disabled={settings.saving}
-            onChangeText={(text) => setLangDraft(text)}
+            onChangeText={(text) =>
+              setLangDraft((prev) => ({
+                text,
+                baseRevision: prev?.baseRevision ?? settings.revision,
+              }))
+            }
           />
           {langDirty ? (
             <SettingsAction
@@ -440,11 +483,17 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
               actionLabel={settings.saving ? t("common.saving") : t("common.save")}
               disabled={settings.saving}
               onPress={() =>
-                void saveField({ language: (langDraft ?? "").trim() }, t("stt.languageSaved"))
+                void saveField(
+                  "stt",
+                  { language: (langDraft?.text ?? "").trim() },
+                  t("stt.languageSaved"),
+                  langDraft?.baseRevision,
+                )
               }
             />
           ) : null}
         </SettingsCard>
+        {renderSectionFeedback("stt")}
       </SettingsSection>
 
       <SettingsSection title={t("voiceMode.section")}>
@@ -456,6 +505,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             disabled={settings.saving}
             onValueChange={(voiceModeSttEnabled) =>
               void saveField(
+                "voiceMode",
                 { voiceModeSttEnabled },
                 voiceModeSttEnabled ? t("voiceMode.sttOn") : t("voiceMode.sttOff"),
               )
@@ -468,6 +518,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             disabled={settings.saving}
             onValueChange={(voiceModeTtsEnabled) =>
               void saveField(
+                "voiceMode",
                 { voiceModeTtsEnabled },
                 voiceModeTtsEnabled ? t("voiceMode.ttsOn") : t("voiceMode.ttsOff"),
               )
@@ -479,7 +530,11 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             options={MISTRAL_TTS_MODELS}
             disabled={settings.saving}
             onValueChange={(ttsModel) =>
-              void saveField({ ttsModel }, t("voiceMode.ttsModelSaved", { model: ttsModel }))
+              void saveField(
+                "voiceMode",
+                { ttsModel },
+                t("voiceMode.ttsModelSaved", { model: ttsModel }),
+              )
             }
           />
           <SettingsSelect<string>
@@ -489,7 +544,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             options={voiceOptions}
             disabled={settings.saving}
             onValueChange={(ttsVoiceId) =>
-              void saveField({ ttsVoiceId }, t("voiceMode.ttsVoiceSaved"))
+              void saveField("voiceMode", { ttsVoiceId }, t("voiceMode.ttsVoiceSaved"))
             }
           />
           <SettingsAction
@@ -502,6 +557,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             onPress={() => previewMutation.mutate(values.ttsVoiceId)}
           />
         </SettingsCard>
+        {renderSectionFeedback("voiceMode")}
       </SettingsSection>
 
       <SettingsSection title={t("bias.section")}>
@@ -513,19 +569,26 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             })}
             hint={t("bias.hint")}
             error={
-              overLimit
-                ? t("bias.overLimit", {
-                    total: String(parsedBias.length),
-                    max: String(MAX_CONTEXT_BIAS_ITEMS),
-                  })
-                : null
+              biasHasConflict
+                ? t("bias.conflictMsg")
+                : overLimit
+                  ? t("bias.overLimit", {
+                      total: String(parsedBias.length),
+                      max: String(MAX_CONTEXT_BIAS_ITEMS),
+                    })
+                  : null
             }
           >
             <View style={{ marginTop: 8 }}>
               <TextInput
                 multiline
-                value={biasDraft ?? values.contextBias}
-                onChangeText={setBiasDraft}
+                value={biasDraft?.text ?? values.contextBias}
+                onChangeText={(text) =>
+                  setBiasDraft((prev) => ({
+                    text,
+                    baseRevision: prev?.baseRevision ?? settings.revision,
+                  }))
+                }
                 placeholder="Paseo&#10;worktree&#10;TypeScript&#10;OpenAPI"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 autoCapitalize="none"
@@ -535,27 +598,52 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
               <View style={styles.buttonRow}>
                 <Pressable
                   accessibilityRole="button"
-                  disabled={!biasDirty || settings.saving}
+                  disabled={!biasDirty || biasHasConflict || settings.saving}
                   onPress={() =>
                     void saveField(
-                      { contextBias: biasDraft ?? values.contextBias },
+                      "bias",
+                      { contextBias: biasDraft?.text ?? values.contextBias },
                       t("bias.savedMsg", {
                         count: Math.min(parsedBias.length, MAX_CONTEXT_BIAS_ITEMS),
                       }),
+                      biasDraft?.baseRevision,
                     )
                   }
-                  style={[styles.primaryBtn, (!biasDirty || settings.saving) && styles.disabledBtn]}
+                  style={[
+                    styles.primaryBtn,
+                    (!biasDirty || biasHasConflict || settings.saving) && styles.disabledBtn,
+                  ]}
                 >
                   <Text style={styles.primaryBtnText}>
                     {settings.saving ? t("bias.savingBtn") : t("bias.saveBtn")}
                   </Text>
                 </Pressable>
+                {biasHasConflict ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setBiasDraft({
+                        text: values.contextBias,
+                        baseRevision: settings.revision,
+                      });
+                      setFeedback(null);
+                    }}
+                    style={styles.secondaryBtn}
+                  >
+                    <Text style={styles.secondaryBtnText}>{t("bias.reloadDraftBtn")}</Text>
+                  </Pressable>
+                ) : null}
                 <Pressable
                   accessibilityRole="button"
                   disabled={settings.saving}
                   onPress={() => {
-                    setBiasDraft(DEFAULT_CONTEXT_BIAS);
-                    void saveField({ contextBias: DEFAULT_CONTEXT_BIAS }, t("bias.resetMsg"));
+                    void saveField("bias", { contextBias: DEFAULT_CONTEXT_BIAS }, t("bias.resetMsg")).then(
+                      (ok) => {
+                        if (ok) {
+                          setBiasDraft(null);
+                        }
+                      },
+                    );
                   }}
                   style={[styles.secondaryBtn, settings.saving && styles.disabledBtn]}
                 >
@@ -565,6 +653,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             </View>
           </SettingsRow>
         </SettingsCard>
+        {renderSectionFeedback("bias")}
       </SettingsSection>
 
       <SettingsSection title={t("key.section")}>
@@ -594,6 +683,7 @@ export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: Mistral
             />
           ) : null}
         </SettingsCard>
+        {renderSectionFeedback("key")}
       </SettingsSection>
     </View>
   );
