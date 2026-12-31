@@ -1,8 +1,15 @@
 {
   "id": "mistral-voice",
   "name": "Mistral Voice",
-  "description": "Mistral Voxtral dictation gateway with editable context_bias vocabulary",
+  "description": "Mistral Voxtral dictation & Voice Mode (STT + TTS) gateway with editable context_bias vocabulary",
+  "icon": "assets/icon.png",
   "media": [],
+  "translations": {
+    "fr": {
+      "name": "Mistral Voice",
+      "description": "Passerelle Mistral Voxtral (dictée & Mode Vocal STT + TTS) avec vocabulaire context_bias éditable"
+    }
+  },
   "requirements": {
     "paseo": ">=0.22.0"
   }

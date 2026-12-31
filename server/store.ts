@@ -2,12 +2,58 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getUsdPerMinute, type MistralModelId, type UsageStats } from "../shared/contracts";
 
 const MISTRAL_KEY_FILE = "mistral.key";
 const SHIM_TOKEN_FILE = "shim.token";
-const PREVIOUS_FILE = "previous-dictation-stt.json";
+const LEGACY_PREVIOUS_FILE = "previous-dictation-stt.json";
+const PREVIOUS_SPEECH_FILE = "previous-speech-config.json";
+const USAGE_FILE = "usage.json";
+
+export interface PreviousSpeechSnapshots {
+  dictationStt?: Record<string, unknown> | null;
+  voiceModeStt?: Record<string, unknown> | null;
+  voiceModeTts?: Record<string, unknown> | null;
+}
+
+function currentMonthKey(): string {
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+export function emptyUsageStats(month = currentMonthKey()): UsageStats {
+  return {
+    month,
+    monthAudioSeconds: 0,
+    monthRequests: 0,
+    monthEstimatedUsd: 0,
+    monthTtsChars: 0,
+    monthTtsRequests: 0,
+    totalAudioSeconds: 0,
+    totalRequests: 0,
+    totalEstimatedUsd: 0,
+  };
+}
+
+function rollMonthIfNeeded(stats: UsageStats): UsageStats {
+  const month = currentMonthKey();
+  if (stats.month === month) return stats;
+  return {
+    ...stats,
+    month,
+    monthAudioSeconds: 0,
+    monthRequests: 0,
+    monthEstimatedUsd: 0,
+    monthTtsChars: 0,
+    monthTtsRequests: 0,
+  };
+}
 
 export class SecretStore {
+  private usageWriteChain: Promise<void> = Promise.resolve();
+
   constructor(private readonly dataDir: string) {}
 
   private async ensureDir(): Promise<void> {
@@ -62,27 +108,103 @@ export class SecretStore {
     return this.removeFile(SHIM_TOKEN_FILE);
   }
 
-  async readPreviousDictation(): Promise<Record<string, unknown> | null> {
+  async readPreviousSpeech(): Promise<PreviousSpeechSnapshots> {
     try {
-      const raw = await fs.readFile(path.join(this.dataDir, PREVIOUS_FILE), "utf8");
+      const raw = await fs.readFile(path.join(this.dataDir, PREVIOUS_SPEECH_FILE), "utf8");
       const parsed: unknown = JSON.parse(raw);
-      return typeof parsed === "object" && parsed !== null
-        ? (parsed as Record<string, unknown>)
-        : null;
+      if (typeof parsed === "object" && parsed !== null) {
+        return parsed as PreviousSpeechSnapshots;
+      }
     } catch {
-      return null;
+      // Fall back to legacy single-site snapshot if present.
+    }
+    try {
+      const raw = await fs.readFile(path.join(this.dataDir, LEGACY_PREVIOUS_FILE), "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null) {
+        return { dictationStt: parsed as Record<string, unknown> };
+      }
+    } catch {
+      // No snapshot saved yet.
+    }
+    return {};
+  }
+
+  async writePreviousSpeech(snapshots: PreviousSpeechSnapshots): Promise<void> {
+    await this.ensureDir();
+    await fs.writeFile(path.join(this.dataDir, PREVIOUS_SPEECH_FILE), JSON.stringify(snapshots), {
+      mode: 0o600,
+    });
+    await this.removeFile(LEGACY_PREVIOUS_FILE);
+  }
+
+  async readUsage(): Promise<UsageStats> {
+    try {
+      const raw = await fs.readFile(path.join(this.dataDir, USAGE_FILE), "utf8");
+      const parsed = JSON.parse(raw) as Partial<UsageStats>;
+      const base = emptyUsageStats(typeof parsed.month === "string" ? parsed.month : undefined);
+      return rollMonthIfNeeded({
+        ...base,
+        monthAudioSeconds: Number(parsed.monthAudioSeconds) || 0,
+        monthRequests: Number(parsed.monthRequests) || 0,
+        monthEstimatedUsd: Number(parsed.monthEstimatedUsd) || 0,
+        monthTtsChars: Number(parsed.monthTtsChars) || 0,
+        monthTtsRequests: Number(parsed.monthTtsRequests) || 0,
+        totalAudioSeconds: Number(parsed.totalAudioSeconds) || 0,
+        totalRequests: Number(parsed.totalRequests) || 0,
+        totalEstimatedUsd: Number(parsed.totalEstimatedUsd) || 0,
+      });
+    } catch {
+      return emptyUsageStats();
     }
   }
 
-  async writePreviousDictation(value: Record<string, unknown> | null): Promise<void> {
+  private async saveUsage(stats: UsageStats): Promise<void> {
     await this.ensureDir();
-    await fs.writeFile(path.join(this.dataDir, PREVIOUS_FILE), JSON.stringify(value), {
+    await fs.writeFile(path.join(this.dataDir, USAGE_FILE), JSON.stringify(stats), {
       mode: 0o600,
     });
   }
 
-  clearPreviousDictation(): Promise<void> {
-    return this.removeFile(PREVIOUS_FILE);
+  recordSttUsage(audioSeconds: number, model: MistralModelId): Promise<void> {
+    const safeSeconds = Math.max(0, Number.isFinite(audioSeconds) ? audioSeconds : 0);
+    const usd = (safeSeconds / 60) * getUsdPerMinute(model);
+    const task = this.usageWriteChain.then(async () => {
+      const current = await this.readUsage();
+      const next: UsageStats = {
+        ...current,
+        monthAudioSeconds: current.monthAudioSeconds + safeSeconds,
+        monthRequests: current.monthRequests + 1,
+        monthEstimatedUsd: current.monthEstimatedUsd + usd,
+        totalAudioSeconds: current.totalAudioSeconds + safeSeconds,
+        totalRequests: current.totalRequests + 1,
+        totalEstimatedUsd: current.totalEstimatedUsd + usd,
+      };
+      await this.saveUsage(next);
+    });
+    this.usageWriteChain = task.catch(() => {});
+    return task;
+  }
+
+  recordTtsUsage(chars: number): Promise<void> {
+    const safeChars = Math.max(0, Math.floor(chars));
+    const task = this.usageWriteChain.then(async () => {
+      const current = await this.readUsage();
+      const next: UsageStats = {
+        ...current,
+        monthTtsChars: current.monthTtsChars + safeChars,
+        monthTtsRequests: current.monthTtsRequests + 1,
+      };
+      await this.saveUsage(next);
+    });
+    this.usageWriteChain = task.catch(() => {});
+    return task;
+  }
+
+  async resetUsage(): Promise<UsageStats> {
+    const fresh = emptyUsageStats();
+    await this.saveUsage(fresh);
+    return fresh;
   }
 
   /**

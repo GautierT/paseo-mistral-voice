@@ -1,7 +1,9 @@
 import {
+  type PluginClientContext,
   type PluginSurfaceProps,
   useRpc,
   useSettings,
+  useTranslation,
 } from "@getpaseo/plugin/client";
 import {
   SettingsAction,
@@ -19,28 +21,58 @@ import { Pressable, Text, TextInput, View } from "react-native";
 import {
   clearApiKeyRpc,
   DEFAULT_CONTEXT_BIAS,
+  FALLBACK_TTS_VOICES,
+  listTtsVoicesRpc,
   MAX_CONTEXT_BIAS_ITEMS,
   MISTRAL_MODELS,
+  MISTRAL_TTS_MODELS,
   type MistralModelId,
+  type MistralTtsModelId,
   mistralVoiceSettings,
   parseContextBias,
+  previewTtsRpc,
+  resetUsageRpc,
   setApiKeyRpc,
   statusRpc,
   testConnectionRpc,
 } from "../shared/contracts";
+import { messages } from "./translations";
 
-export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export interface MistralVoiceSettingsProps extends PluginSurfaceProps {
+  playAudio?: PluginClientContext["playAudio"];
+}
+
+function formatMinutes(seconds: number): string {
+  return (seconds / 60).toFixed(1);
+}
+
+function formatUsd(usd: number): string {
+  return usd < 0.01 && usd > 0 ? usd.toFixed(4) : usd.toFixed(2);
+}
+
+export function MistralVoiceSettingsScreen({ theme, layout, playAudio }: MistralVoiceSettingsProps) {
+  const { t, locale } = useTranslation(messages);
   const queryClient = useQueryClient();
   const settings = useSettings(mistralVoiceSettings);
   const fetchStatus = useRpc(statusRpc);
   const callSetApiKey = useRpc(setApiKeyRpc);
   const callClearApiKey = useRpc(clearApiKeyRpc);
   const callTestConnection = useRpc(testConnectionRpc);
+  const callResetUsage = useRpc(resetUsageRpc);
+  const fetchTtsVoices = useRpc(listTtsVoicesRpc);
+  const callPreviewTts = useRpc(previewTtsRpc);
 
   const statusQuery = useQuery({
     queryKey: ["mistral-voice", "status"],
     queryFn: () => fetchStatus({}),
     refetchInterval: 15_000,
+  });
+
+  const voicesQuery = useQuery({
+    queryKey: ["mistral-voice", "tts-voices"],
+    queryFn: () => fetchTtsVoices({}),
+    enabled: Boolean(statusQuery.data?.hasApiKey),
+    staleTime: 10 * 60_000,
   });
 
   const [biasDraft, setBiasDraft] = useState<string | null>(null);
@@ -63,20 +95,20 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
     onSuccess: async () => {
       setApiKeyDraft("");
       apiKeyInputRef.current?.replaceText("");
-      setFeedback({ tone: "good", text: "Clé API Mistral enregistrée (0600 côté daemon)." });
-      await queryClient.invalidateQueries({ queryKey: ["mistral-voice", "status"] });
+      setFeedback({ tone: "good", text: t("key.savedMsg") });
+      await queryClient.invalidateQueries({ queryKey: ["mistral-voice"] });
     },
     onError: (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ tone: "bad", text: `Erreur clé API : ${msg}` });
+      const error = err instanceof Error ? err.message : String(err);
+      setFeedback({ tone: "bad", text: t("key.saveFail", { error }) });
     },
   });
 
   const clearKeyMutation = useMutation({
     mutationFn: () => callClearApiKey({}),
     onSuccess: async () => {
-      setFeedback({ tone: "good", text: "Clé API supprimée et config dictée restaurée." });
-      await queryClient.invalidateQueries({ queryKey: ["mistral-voice", "status"] });
+      setFeedback({ tone: "good", text: t("key.clearedMsg") });
+      await queryClient.invalidateQueries({ queryKey: ["mistral-voice"] });
     },
   });
 
@@ -85,35 +117,82 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
     onSuccess: async (res) => {
       setFeedback({
         tone: res.ok ? "good" : "bad",
-        text: res.ok ? `Test Mistral réussi : ${res.message}` : `Échec test : ${res.message}`,
+        text: res.ok
+          ? t("status.testOk", { message: res.message })
+          : t("status.testFail", { message: res.message }),
       });
       await queryClient.invalidateQueries({ queryKey: ["mistral-voice", "status"] });
     },
     onError: (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFeedback({ tone: "bad", text: `Erreur test : ${msg}` });
+      const message = err instanceof Error ? err.message : String(err);
+      setFeedback({ tone: "bad", text: t("status.testFail", { message }) });
+    },
+  });
+
+  const resetUsageMutation = useMutation({
+    mutationFn: () => callResetUsage({}),
+    onSuccess: async () => {
+      setFeedback({ tone: "good", text: t("status.resetUsageDone") });
+      await queryClient.invalidateQueries({ queryKey: ["mistral-voice", "status"] });
+    },
+  });
+
+  const previewMutation = useMutation({
+    mutationFn: (voiceId: string) => callPreviewTts({ voiceId, locale }),
+    onSuccess: async (res) => {
+      if (typeof playAudio === "function") {
+        await playAudio({ base64: res.base64, mimeType: res.mimeType });
+        setFeedback({ tone: "good", text: t("voiceMode.previewOk", { ms: String(res.durationMs) }) });
+      } else {
+        setFeedback({
+          tone: "good",
+          text: t("voiceMode.previewNoAudio", { ms: String(res.durationMs) }),
+        });
+      }
+    },
+    onError: (err: unknown) => {
+      const error = err instanceof Error ? err.message : String(err);
+      setFeedback({ tone: "bad", text: t("voiceMode.previewFail", { error }) });
     },
   });
 
   const parsedBias = useMemo(
-    () => parseContextBias(biasDraft ?? (settings.status === "ready" ? settings.values.contextBias : "")),
+    () =>
+      parseContextBias(
+        biasDraft ?? (settings.status === "ready" ? settings.values.contextBias : ""),
+      ),
     [biasDraft, settings],
   );
+
+  const voiceOptions = useMemo(() => {
+    const live = voicesQuery.data?.voices;
+    if (live && live.length > 0) {
+      const sorted = [...live].sort((a, b) => {
+        const langA = a.languages[0] ?? "zz";
+        const langB = b.languages[0] ?? "zz";
+        if (langA !== langB) return langA.localeCompare(langB);
+        return a.name.localeCompare(b.name);
+      });
+      return sorted.map((v) => ({
+        value: v.id,
+        label: `${v.name} (${[v.languages.join("/"), v.gender].filter(Boolean).join(" · ")})`,
+      }));
+    }
+    return FALLBACK_TTS_VOICES.map((v) => ({ value: v.id, label: v.label }));
+  }, [voicesQuery.data]);
 
   const overLimit = parsedBias.length > MAX_CONTEXT_BIAS_ITEMS;
   const biasDirty =
     settings.status === "ready" && biasDraft !== null && biasDraft !== settings.values.contextBias;
   const langDirty =
-    settings.status === "ready" && langDraft !== null && langDraft.trim() !== settings.values.language;
+    settings.status === "ready" &&
+    langDraft !== null &&
+    langDraft.trim() !== settings.values.language;
 
   const styles = useMemo(
     () => ({
       container: {
         gap: layout.compact ? 16 : 20,
-      },
-      statusText: {
-        color: theme.colors.foreground,
-        fontSize: theme.fontSize?.base ?? 14,
       },
       mutedText: {
         color: theme.colors.foregroundMuted,
@@ -174,7 +253,7 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
   if (settings.status === "loading") {
     return (
       <View style={styles.container}>
-        <Text style={styles.mutedText}>Chargement des réglages Mistral Voice…</Text>
+        <Text style={styles.mutedText}>{t("loading")}</Text>
       </View>
     );
   }
@@ -182,16 +261,16 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
   if (settings.status !== "ready") {
     return (
       <View style={styles.container}>
-        <SettingsSection title="Erreur de configuration">
+        <SettingsSection title={t("invalid.section")}>
           <SettingsCard>
             <SettingsRow
-              label="Réglages invalides"
+              label={t("invalid.label")}
               error={settings.error}
-              hint="Réinitialisez pour revenir aux valeurs par défaut."
+              hint={t("invalid.hint")}
             />
             <SettingsAction
-              label="Réinitialiser"
-              actionLabel="Rétablir les défauts"
+              label={t("invalid.actionLabel")}
+              actionLabel={t("invalid.actionBtn")}
               onPress={() => void settings.reset()}
             />
           </SettingsCard>
@@ -213,13 +292,23 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
     }
   };
 
+  const routedSites: string[] = [];
+  if (status?.managingDictation) routedSites.push("Dictation STT");
+  if (status?.managingVoiceModeStt) routedSites.push("Voice STT");
+  if (status?.managingVoiceModeTts) routedSites.push("Voice TTS");
+
   const statusSummary = !status
-    ? "Lecture du statut…"
-    : status.managingDictation
-      ? `Actif sur ${status.baseUrl} · ${status.activeBiasCount} termes context_bias`
+    ? t("status.reading")
+    : routedSites.length > 0
+      ? t("status.activeSummary", {
+          baseUrl: status.baseUrl ?? "127.0.0.1",
+          count: status.activeBiasCount,
+        })
       : !status.hasApiKey
-        ? "En attente d'une clé API Mistral"
-        : "Passerelle désactivée (dictée Paseo sur votre config précédente)";
+        ? t("status.noKey")
+        : t("status.disabled");
+
+  const usage = status?.usage;
 
   return (
     <View style={styles.container}>
@@ -246,98 +335,189 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
         </View>
       ) : null}
 
-      <SettingsSection title="Statut">
+      <SettingsSection title={t("status.section")}>
         <SettingsCard>
           <SettingsRow
-            label="Passerelle Mistral"
+            label={t("status.gatewayLabel")}
             hint={statusSummary}
             error={status?.lastError ?? settings.saveError}
           >
-            {status?.lastDurationMs !== null && status?.lastDurationMs !== undefined ? (
-              <Text style={styles.mutedText}>
-                Dernière transcription : {status.lastDurationMs} ms
-              </Text>
-            ) : null}
+            <View style={{ gap: 2 }}>
+              {routedSites.length > 0 ? (
+                <Text style={styles.mutedText}>
+                  {t("status.sitesActive", { sites: routedSites.join(" · ") })}
+                </Text>
+              ) : null}
+              {status?.lastDurationMs !== null && status?.lastDurationMs !== undefined ? (
+                <Text style={styles.mutedText}>
+                  {t("status.lastLatency", { ms: String(status.lastDurationMs) })}
+                </Text>
+              ) : null}
+            </View>
           </SettingsRow>
+          {usage ? (
+            <SettingsRow
+              label={t("status.usageLabel", { month: usage.month })}
+              hint={t("status.usageHint", {
+                minutes: formatMinutes(usage.monthAudioSeconds),
+                requests: String(usage.monthRequests),
+                usd: formatUsd(usage.monthEstimatedUsd),
+                totalMinutes: formatMinutes(usage.totalAudioSeconds),
+                totalUsd: formatUsd(usage.totalEstimatedUsd),
+              })}
+            >
+              {usage.monthTtsRequests > 0 ? (
+                <Text style={styles.mutedText}>
+                  {t("status.usageTts", {
+                    requests: String(usage.monthTtsRequests),
+                    chars: String(usage.monthTtsChars),
+                  })}
+                </Text>
+              ) : null}
+            </SettingsRow>
+          ) : null}
           <SettingsAction
-            label="Test en direct"
-            hint="Envoie 1s d'audio test avec le modèle et le context_bias actifs"
-            actionLabel={testMutation.isPending ? "Test en cours…" : "Tester Mistral"}
+            label={t("status.testLabel")}
+            hint={t("status.testHint")}
+            actionLabel={testMutation.isPending ? t("status.testingBtn") : t("status.testBtn")}
             disabled={testMutation.isPending || !status?.hasApiKey}
             onPress={() => testMutation.mutate()}
           />
+          {usage && (usage.totalRequests > 0 || usage.monthTtsRequests > 0) ? (
+            <SettingsAction
+              label={t("status.resetUsageLabel")}
+              actionLabel={t("status.resetUsageBtn")}
+              disabled={resetUsageMutation.isPending}
+              onPress={() => resetUsageMutation.mutate()}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Dictée Voxtral">
+      <SettingsSection title={t("stt.section")}>
         <SettingsCard>
           <SettingsSwitch
-            label="Activer la passerelle Mistral"
-            hint="Dirige la dictée Paseo vers le proxy local avec context_bias (restaure la config précédente si désactivé)"
+            label={t("stt.enableLabel")}
+            hint={t("stt.enableHint")}
             value={values.enabled}
             disabled={settings.saving}
             onValueChange={(enabled) =>
-              void saveField(
-                { enabled },
-                enabled ? "Passerelle activée." : "Passerelle désactivée (config restaurée).",
-              )
+              void saveField({ enabled }, enabled ? t("stt.enabledMsg") : t("stt.disabledMsg"))
             }
           />
           <SettingsSwitch
-            label="Tolérance dictée côté LLM"
-            hint="Ajoute une consigne courte aux agents pour tolérer les homophones et coquilles phonétiques de dictée"
+            label={t("stt.promptHintLabel")}
+            hint={t("stt.promptHintDesc")}
             value={values.dictationPromptHint}
             disabled={settings.saving}
             onValueChange={(dictationPromptHint) =>
               void saveField(
                 { dictationPromptHint },
-                dictationPromptHint
-                  ? "Tolérance dictée activée pour les prochaines sessions agent."
-                  : "Tolérance dictée désactivée.",
+                dictationPromptHint ? t("stt.promptHintOn") : t("stt.promptHintOff"),
               )
             }
           />
           <SettingsSelect<MistralModelId>
-            label="Modèle Voxtral"
-            hint="voxtral-small-transcribe-3-1 offre la meilleure précision multilingue/franglais"
+            label={t("stt.modelLabel")}
+            hint={t("stt.modelHint")}
             value={values.model}
-            options={MISTRAL_MODELS}
+            options={MISTRAL_MODELS.map((m) => ({ value: m.value, label: m.label }))}
             disabled={settings.saving}
-            onValueChange={(model) => void saveField({ model }, `Modèle passé sur ${model}.`)}
+            onValueChange={(model) => void saveField({ model }, t("stt.modelSaved", { model }))}
           />
           <SettingsInput
             ref={langInputRef}
-            label="Langue (optionnel)"
-            hint="Laisser vide pour la détection auto (recommandé en franglais), ou saisir fr / en"
+            label={t("stt.languageLabel")}
+            hint={t("stt.languageHint")}
             initialValue={values.language}
-            placeholder="auto (ex. fr)"
+            placeholder={t("stt.languagePlaceholder")}
             disabled={settings.saving}
             onChangeText={(text) => setLangDraft(text)}
           />
           {langDirty ? (
             <SettingsAction
-              label="Appliquer la langue"
-              actionLabel={settings.saving ? "Enregistrement…" : "Enregistrer"}
+              label={t("stt.languageApplyLabel")}
+              actionLabel={settings.saving ? t("common.saving") : t("common.save")}
               disabled={settings.saving}
               onPress={() =>
-                void saveField(
-                  { language: (langDraft ?? "").trim() },
-                  "Langue enregistrée.",
-                )
+                void saveField({ language: (langDraft ?? "").trim() }, t("stt.languageSaved"))
               }
             />
           ) : null}
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Vocabulaire métier (context_bias)">
+      <SettingsSection title={t("voiceMode.section")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("voiceMode.sttLabel")}
+            hint={t("voiceMode.sttHint")}
+            value={values.voiceModeSttEnabled}
+            disabled={settings.saving}
+            onValueChange={(voiceModeSttEnabled) =>
+              void saveField(
+                { voiceModeSttEnabled },
+                voiceModeSttEnabled ? t("voiceMode.sttOn") : t("voiceMode.sttOff"),
+              )
+            }
+          />
+          <SettingsSwitch
+            label={t("voiceMode.ttsLabel")}
+            hint={t("voiceMode.ttsHint")}
+            value={values.voiceModeTtsEnabled}
+            disabled={settings.saving}
+            onValueChange={(voiceModeTtsEnabled) =>
+              void saveField(
+                { voiceModeTtsEnabled },
+                voiceModeTtsEnabled ? t("voiceMode.ttsOn") : t("voiceMode.ttsOff"),
+              )
+            }
+          />
+          <SettingsSelect<MistralTtsModelId>
+            label={t("voiceMode.ttsModelLabel")}
+            value={values.ttsModel}
+            options={MISTRAL_TTS_MODELS}
+            disabled={settings.saving}
+            onValueChange={(ttsModel) =>
+              void saveField({ ttsModel }, t("voiceMode.ttsModelSaved", { model: ttsModel }))
+            }
+          />
+          <SettingsSelect<string>
+            label={t("voiceMode.ttsVoiceLabel")}
+            hint={t("voiceMode.ttsVoiceHint", { count: voiceOptions.length })}
+            value={values.ttsVoiceId}
+            options={voiceOptions}
+            disabled={settings.saving}
+            onValueChange={(ttsVoiceId) =>
+              void saveField({ ttsVoiceId }, t("voiceMode.ttsVoiceSaved"))
+            }
+          />
+          <SettingsAction
+            label={t("voiceMode.previewLabel")}
+            hint={t("voiceMode.previewHint")}
+            actionLabel={
+              previewMutation.isPending ? t("voiceMode.previewingBtn") : t("voiceMode.previewBtn")
+            }
+            disabled={previewMutation.isPending || !status?.hasApiKey}
+            onPress={() => previewMutation.mutate(values.ttsVoiceId)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title={t("bias.section")}>
         <SettingsCard>
           <SettingsRow
-            label={`Termes actifs : ${Math.min(parsedBias.length, MAX_CONTEXT_BIAS_ITEMS)} / ${MAX_CONTEXT_BIAS_ITEMS}`}
-            hint="Un mot ou expression par ligne (ou séparés par des virgules). Les lignes commençant par # sont ignorées."
+            label={t("bias.countLabel", {
+              active: String(Math.min(parsedBias.length, MAX_CONTEXT_BIAS_ITEMS)),
+              max: String(MAX_CONTEXT_BIAS_ITEMS),
+            })}
+            hint={t("bias.hint")}
             error={
               overLimit
-                ? `${parsedBias.length} termes détectés : seuls les ${MAX_CONTEXT_BIAS_ITEMS} premiers seront envoyés à Mistral.`
+                ? t("bias.overLimit", {
+                    total: String(parsedBias.length),
+                    max: String(MAX_CONTEXT_BIAS_ITEMS),
+                  })
                 : null
             }
           >
@@ -359,16 +539,15 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
                   onPress={() =>
                     void saveField(
                       { contextBias: biasDraft ?? values.contextBias },
-                      `Vocabulaire enregistré (${Math.min(parsedBias.length, MAX_CONTEXT_BIAS_ITEMS)} termes actifs).`,
+                      t("bias.savedMsg", {
+                        count: Math.min(parsedBias.length, MAX_CONTEXT_BIAS_ITEMS),
+                      }),
                     )
                   }
-                  style={[
-                    styles.primaryBtn,
-                    (!biasDirty || settings.saving) && styles.disabledBtn,
-                  ]}
+                  style={[styles.primaryBtn, (!biasDirty || settings.saving) && styles.disabledBtn]}
                 >
                   <Text style={styles.primaryBtnText}>
-                    {settings.saving ? "Enregistrement…" : "Enregistrer le vocabulaire"}
+                    {settings.saving ? t("bias.savingBtn") : t("bias.saveBtn")}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -376,14 +555,11 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
                   disabled={settings.saving}
                   onPress={() => {
                     setBiasDraft(DEFAULT_CONTEXT_BIAS);
-                    void saveField(
-                      { contextBias: DEFAULT_CONTEXT_BIAS },
-                      "Liste par défaut rétablie.",
-                    );
+                    void saveField({ contextBias: DEFAULT_CONTEXT_BIAS }, t("bias.resetMsg"));
                   }}
                   style={[styles.secondaryBtn, settings.saving && styles.disabledBtn]}
                 >
-                  <Text style={styles.secondaryBtnText}>Rétablir par défaut</Text>
+                  <Text style={styles.secondaryBtnText}>{t("bias.resetBtn")}</Text>
                 </Pressable>
               </View>
             </View>
@@ -391,32 +567,28 @@ export function MistralVoiceSettingsScreen({ theme, layout }: PluginSurfaceProps
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Clé API Mistral">
+      <SettingsSection title={t("key.section")}>
         <SettingsCard>
           <SettingsInput
             ref={apiKeyInputRef}
-            label="Clé API"
-            hint={
-              status?.hasApiKey
-                ? "Une clé est enregistrée en 0600 côté daemon (jamais réaffichée)."
-                : "Aucune clé enregistrée."
-            }
-            placeholder={status?.hasApiKey ? "Saisir une nouvelle clé pour remplacer" : "Clé Mistral…"}
+            label={t("key.label")}
+            hint={status?.hasApiKey ? t("key.savedHint") : t("key.missingHint")}
+            placeholder={status?.hasApiKey ? t("key.replacePlaceholder") : t("key.newPlaceholder")}
             secureTextEntry
             disabled={setKeyMutation.isPending}
             onChangeText={setApiKeyDraft}
           />
           <SettingsAction
-            label="Enregistrer la clé"
-            actionLabel={setKeyMutation.isPending ? "Enregistrement…" : "Enregistrer"}
+            label={t("key.saveLabel")}
+            actionLabel={setKeyMutation.isPending ? t("key.savingBtn") : t("key.saveBtn")}
             disabled={setKeyMutation.isPending || apiKeyDraft.trim().length === 0}
             onPress={() => setKeyMutation.mutate(apiKeyDraft.trim())}
           />
           {status?.hasApiKey ? (
             <SettingsAction
-              label="Supprimer la clé"
-              hint="Efface la clé stockée et restaure la config dictée précédente"
-              actionLabel={clearKeyMutation.isPending ? "Suppression…" : "Supprimer"}
+              label={t("key.clearLabel")}
+              hint={t("key.clearHint")}
+              actionLabel={clearKeyMutation.isPending ? t("key.clearingBtn") : t("key.clearBtn")}
               disabled={clearKeyMutation.isPending}
               onPress={() => clearKeyMutation.mutate()}
             />

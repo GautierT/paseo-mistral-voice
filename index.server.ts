@@ -2,20 +2,29 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   clearApiKeyRpc,
   DICTATION_PROMPT_HINT,
+  listTtsVoicesRpc,
   MAX_CONTEXT_BIAS_ITEMS,
   mistralVoiceSettings,
   parseContextBias,
+  previewTtsRpc,
+  resetUsageRpc,
   setApiKeyRpc,
   statusRpc,
   testConnectionRpc,
   type MistralVoiceSettingsValues,
 } from "./shared/contracts";
 import {
-  isManagingDictation,
-  restoreDictationIfOurs,
-  takeOverDictation,
+  getManagedSitesStatus,
+  restoreAllSpeechSitesIfOurs,
+  syncAllSpeechSites,
 } from "./server/config-manager";
-import { startMistralProxy, testMistralConnection, type StartedProxy } from "./server/proxy";
+import {
+  listMistralTtsVoices,
+  startMistralProxy,
+  synthesizePreviewWav,
+  testMistralConnection,
+  type StartedProxy,
+} from "./server/proxy";
 import { SecretStore } from "./server/store";
 
 export default async function contribute(server: PluginServerContext) {
@@ -42,10 +51,15 @@ export default async function contribute(server: PluginServerContext) {
     getToken: () => shimToken,
     getApiKey: () => store.readMistralKey(),
     getSettings: () => currentSettings,
-    onSuccess: (durationMs) => {
+    onSttSuccess: (durationMs, audioSeconds, model) => {
       lastTranscriptionAt = new Date().toISOString();
       lastDurationMs = durationMs;
       lastError = null;
+      void store.recordSttUsage(audioSeconds, model);
+    },
+    onTtsSuccess: (chars) => {
+      lastError = null;
+      void store.recordTtsUsage(chars);
     },
     onError: (msg) => {
       lastError = msg;
@@ -54,20 +68,20 @@ export default async function contribute(server: PluginServerContext) {
 
   console.log(`[mistral-voice] Loopback proxy listening on ${proxy.baseUrl}`);
 
-  const syncDictationRouting = async () => {
+  const syncRouting = async () => {
     try {
       const hasKey = (await store.readMistralKey()) !== null;
-      if (currentSettings.enabled && hasKey) {
-        await takeOverDictation(
-          server.paseo,
-          store,
-          proxy.baseUrl,
-          shimToken,
-          currentSettings.model,
-        );
-      } else {
-        await restoreDictationIfOurs(server.paseo, store, proxy.baseUrl);
-      }
+      await syncAllSpeechSites(server.paseo, store, {
+        baseUrl: proxy.baseUrl,
+        token: shimToken,
+        hasKey,
+        dictationSttEnabled: currentSettings.enabled,
+        voiceModeSttEnabled: currentSettings.voiceModeSttEnabled,
+        voiceModeTtsEnabled: currentSettings.voiceModeTtsEnabled,
+        sttModel: currentSettings.model,
+        ttsModel: currentSettings.ttsModel,
+        ttsVoiceId: currentSettings.ttsVoiceId,
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       lastError = `Config sync failed: ${msg}`;
@@ -75,7 +89,7 @@ export default async function contribute(server: PluginServerContext) {
     }
   };
 
-  await syncDictationRouting();
+  await syncRouting();
 
   const stopPromptHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background) return;
@@ -89,46 +103,62 @@ export default async function contribute(server: PluginServerContext) {
 
   const stopSettingsSub = settingsHandle.subscribe((next) => {
     if (next.status !== "ready") return;
-    const prevEnabled = currentSettings.enabled;
-    const prevModel = currentSettings.model;
+    const prev = currentSettings;
     currentSettings = next.values;
-    if (prevEnabled !== currentSettings.enabled || prevModel !== currentSettings.model) {
-      void syncDictationRouting();
+    if (
+      prev.enabled !== currentSettings.enabled ||
+      prev.model !== currentSettings.model ||
+      prev.voiceModeSttEnabled !== currentSettings.voiceModeSttEnabled ||
+      prev.voiceModeTtsEnabled !== currentSettings.voiceModeTtsEnabled ||
+      prev.ttsModel !== currentSettings.ttsModel ||
+      prev.ttsVoiceId !== currentSettings.ttsVoiceId
+    ) {
+      void syncRouting();
     }
   });
 
   server.handle(statusRpc, async (_input, ctx) => {
-    const hasApiKey = (await store.readMistralKey()) !== null;
-    const managingDictation = await isManagingDictation(ctx.paseo, proxy.baseUrl).catch(
-      () => false,
-    );
+    const [hasApiKey, managed, usage] = await Promise.all([
+      store.readMistralKey().then((k) => k !== null),
+      getManagedSitesStatus(ctx.paseo, proxy.baseUrl).catch(() => ({
+        dictationStt: false,
+        voiceModeStt: false,
+        voiceModeTts: false,
+      })),
+      store.readUsage(),
+    ]);
     const parsedBias = parseContextBias(currentSettings.contextBias);
     return {
       proxyRunning: true,
       baseUrl: proxy.baseUrl,
       port: proxy.port,
-      managingDictation,
+      managingDictation: managed.dictationStt,
+      managingVoiceModeStt: managed.voiceModeStt,
+      managingVoiceModeTts: managed.voiceModeTts,
       hasApiKey,
       model: currentSettings.model,
+      ttsModel: currentSettings.ttsModel,
+      ttsVoiceId: currentSettings.ttsVoiceId,
       language: currentSettings.language,
       activeBiasCount: Math.min(parsedBias.length, MAX_CONTEXT_BIAS_ITEMS),
       totalParsedBiasCount: parsedBias.length,
       lastTranscriptionAt,
       lastDurationMs,
       lastError,
+      usage,
     };
   });
 
   server.handle(setApiKeyRpc, async ({ apiKey }) => {
     await store.writeMistralKey(apiKey);
     lastError = null;
-    await syncDictationRouting();
+    await syncRouting();
     return { ok: true };
   });
 
   server.handle(clearApiKeyRpc, async () => {
     await store.clearMistralKey();
-    await syncDictationRouting();
+    await syncRouting();
     return { ok: true };
   });
 
@@ -142,23 +172,34 @@ export default async function contribute(server: PluginServerContext) {
         model: currentSettings.model,
         biasCount: 0,
         promptTokens: null,
-        message: "Aucune clé API Mistral enregistrée.",
+        message: "No Mistral API key configured.",
       };
     }
     const result = await testMistralConnection(apiKey, currentSettings);
-    if (result.ok) {
-      lastError = null;
-    } else {
-      lastError = result.message;
-    }
+    lastError = result.ok ? null : result.message;
     return result;
+  });
+
+  server.handle(resetUsageRpc, async () => store.resetUsage());
+
+  server.handle(listTtsVoicesRpc, async () => {
+    const apiKey = await store.readMistralKey();
+    if (!apiKey) return { voices: [] };
+    const voices = await listMistralTtsVoices(apiKey);
+    return { voices };
+  });
+
+  server.handle(previewTtsRpc, async ({ voiceId, locale }) => {
+    const apiKey = await store.readMistralKey();
+    if (!apiKey) throw new Error("Mistral API key is not configured.");
+    return synthesizePreviewWav(apiKey, currentSettings.ttsModel, voiceId, locale);
   });
 
   return async () => {
     stopPromptHook();
     stopSettingsSub();
-    await restoreDictationIfOurs(server.paseo, store, proxy.baseUrl).catch((err: unknown) => {
-      console.error("[mistral-voice] Failed to restore dictation config on stop:", err);
+    await restoreAllSpeechSitesIfOurs(server.paseo, store, proxy.baseUrl).catch((err: unknown) => {
+      console.error("[mistral-voice] Failed to restore speech config on stop:", err);
     });
     await proxy.stop();
     console.log("[mistral-voice] Stopped.");
