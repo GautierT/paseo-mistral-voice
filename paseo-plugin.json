@@ -1,0 +1,9 @@
+{
+  "id": "mistral-voice",
+  "name": "Mistral Voice",
+  "description": "Mistral Voxtral dictation gateway with editable context_bias vocabulary",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.0"
+  }
+}

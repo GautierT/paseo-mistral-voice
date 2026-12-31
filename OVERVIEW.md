@@ -1,0 +1,7 @@
+Mistral Voice routes Paseo dictation to Mistral Voxtral through a local loopback endpoint so your custom context_bias vocabulary is sent on every transcription.
+
+How it works: the plugin runs an authenticated HTTP server on 127.0.0.1 on the daemon machine and points Paseo dictation at it. When Paseo sends an audio recording, the gateway forwards it to api.mistral.ai/v1/audio/transcriptions with your chosen Voxtral model, optional language hint, and up to 100 context_bias words or phrases. An optional setting also appends a short dictation-tolerance note to interactive agent sessions so agents handle phonetic transcription slips gracefully.
+
+Setup: open Settings, Plugins, Mistral Voice to configure or test your Mistral API key, pick a Voxtral transcription model, toggle dictation tolerance, and edit your context_bias vocabulary from desktop or mobile. If Paseo dictation was already configured for api.mistral.ai, the existing API key is imported automatically into a daemon-only 0600 file.
+
+Data and limits: dictated audio and configured context_bias entries are sent to api.mistral.ai. The Mistral API key and loopback bearer token are stored only on the daemon machine under plugin-data with 0600 permissions and are never returned to clients. Mistral supports up to 100 context_bias entries per request. Disabling or removing the plugin restores the previous Paseo dictation setting when Paseo still points at the gateway.
