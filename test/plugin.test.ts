@@ -16,6 +16,7 @@ import { buildMistralMultipart, computeSttTimeoutMs } from "../server/proxy";
 import { SecretStore, type RawDaemonSpeechSites } from "../server/store";
 import { createTestWav16k, extractPcmFromWav } from "../server/wav";
 import { MAX_CONTEXT_BIAS_ITEMS, parseContextBias } from "../shared/contracts";
+import { messages } from "../client/translations";
 
 /**
  * Mirrors Paseo daemon's exact mergeSpeechSettingsPatch behavior from speech-settings.js:
@@ -393,5 +394,15 @@ describe("SecretStore atomic usage & bootstrap-once", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
       await fs.rm(fakeHome, { recursive: true, force: true });
     }
+  });
+});
+
+describe("client translations runtime validation", () => {
+  it("loads defineTranslations without invalid key or placeholder errors", () => {
+    assert.ok(messages.message("plugin.title"));
+    assert.ok(messages.message("command.openSettings"));
+    assert.ok(messages.message("status.activeSummary", { baseUrl: "http://127.0.0.1", count: 72 }));
+    assert.ok(messages.message("bias.savedMsg", { count: 24 }));
+    assert.ok(messages.message("voiceMode.ttsVoiceHint", { count: 74 }));
   });
 });
